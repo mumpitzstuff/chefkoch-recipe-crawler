@@ -1,2 +1,2 @@
-scrapy >= 2.11.2
+scrapy >= 2.19
 twisted

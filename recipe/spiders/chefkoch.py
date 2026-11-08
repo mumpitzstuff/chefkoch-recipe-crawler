@@ -1,9 +1,43 @@
 import re
 import json
+import random
+from urllib.parse import urlencode, urlsplit
 from scrapy.spiders import CrawlSpider, Rule, Request
 from scrapy.linkextractors import LinkExtractor
+from scrapy.utils.asyncio import sleep
 
 from ..util import text, html, strip_hash_qs, load_existing_recipe_ids
+
+
+SEARCH_RESULTS_PAGE_RE = re.compile(r'^/rs/s\d+/([^/]+)/Rezepte\.html$')
+CATEGORY_DOWNLOAD_SLOT = 'chefkoch-category'
+
+
+def normalize_markdown_href(value):
+    match = re.fullmatch(r'\[[^\]]+\]\((https?://[^)\s]+)\)', value)
+    return match.group(1) if match else value
+
+
+def recipe_search_words(url):
+    match = re.fullmatch(r'/rezepte/\d+/([^/]+?)(?:\.html)?', urlsplit(url).path)
+    if not match:
+        return []
+    words = re.split(r'[-_]+', match.group(1))
+    return list(dict.fromkeys(word for word in words if word and word[0].isupper()))
+
+
+def recipe_search_terms(url, ingredients):
+    terms = recipe_search_words(url)
+    if isinstance(ingredients, list):
+        for ingredient in ingredients:
+            if not isinstance(ingredient, dict):
+                continue
+            name = ingredient.get('name')
+            if isinstance(name, str):
+                match = re.search(r'[^\W\d_]+', name)
+                if match:
+                    terms.append(match.group())
+    return terms
 
 
 class ChefkochSpider(CrawlSpider):
@@ -14,7 +48,10 @@ class ChefkochSpider(CrawlSpider):
     rules = (
         # category pages — crawled slowly to avoid triggering rate limits
         Rule(
-            LinkExtractor(allow=(r'/rs/s\d+(?:t\d+)?/')),
+            LinkExtractor(
+                allow=(r'/rs/s\d+(?:t\d+(?:,\d+)*)?/'),
+                process_value=normalize_markdown_href
+            ),
             process_request='process_category_request'
         ),
         # recipes
@@ -37,28 +74,66 @@ class ChefkochSpider(CrawlSpider):
     @classmethod
     def from_crawler(cls, crawler, *args, **kwargs):
         spider = super().from_crawler(crawler, *args, **kwargs)
+        download_slots = crawler.settings.getdict('DOWNLOAD_SLOTS')
+        download_slots[CATEGORY_DOWNLOAD_SLOT] = {
+            **download_slots.get(CATEGORY_DOWNLOAD_SLOT, {}),
+            'delay': crawler.settings.getfloat('CATEGORY_DOWNLOAD_DELAY', 30.0),
+            'jitter': 0.0,
+        }
+        crawler.settings.set(
+            'DOWNLOAD_SLOTS', download_slots, priority=crawler.settings.maxpriority()
+        )
+        spider.recipe_json_file = crawler.settings.get('RECIPE_JSON_FILE')
+        spider.recipe_search_mode = crawler.settings.getbool('RECIPE_SEARCH_MODE', False)
+        if spider.recipe_search_mode and not spider.recipe_json_file:
+            raise ValueError('RECIPE_SEARCH_MODE requires RECIPE_JSON_FILE')
+        spider.update_existing = crawler.settings.getbool('UPDATE_EXISTING', False)
+        if spider.update_existing and not spider.recipe_json_file:
+            raise ValueError('UPDATE_EXISTING requires RECIPE_JSON_FILE')
         spider.deduplication_enabled = crawler.settings.getbool('DEDUPLICATION_ENABLED', True)
-        if spider.deduplication_enabled:
+        if spider.deduplication_enabled and not spider.update_existing:
             existing_file = crawler.settings.get('EXISTING_RECIPES_FILE', 'recipes.jsonl')
             spider.existing_recipe_ids = load_existing_recipe_ids(existing_file)
             if spider.existing_recipe_ids:
                 spider.logger.info('Loaded %d existing recipe IDs from %s - they will be skipped' % (len(spider.existing_recipe_ids), existing_file))
         else:
             spider.existing_recipe_ids = set()
-            spider.logger.info('Deduplication is disabled via DEDUPLICATION_ENABLED=False.')
+            if spider.update_existing:
+                spider.logger.info('Existing recipes from %s will be refreshed.', spider.recipe_json_file)
+            else:
+                spider.logger.info('Deduplication is disabled via DEDUPLICATION_ENABLED=False.')
         return spider
 
     def process_category_request(self, request, response):
         """Apply a generous delay to category/search pages to avoid rate limiting."""
+        if response.meta.get('recipe_search_mode'):
+            request_match = SEARCH_RESULTS_PAGE_RE.fullmatch(urlsplit(request.url).path)
+            if not request_match:
+                return None
+            response_match = SEARCH_RESULTS_PAGE_RE.fullmatch(urlsplit(response.url).path)
+            if (
+                response_match
+                and request_match.group(1).casefold() != response_match.group(1).casefold()
+            ):
+                return None
         return request.replace(
-            meta={**request.meta, 'download_delay': self.settings.getfloat('CATEGORY_DOWNLOAD_DELAY', 30.0)}
+            meta={
+                **request.meta,
+                'download_slot': CATEGORY_DOWNLOAD_SLOT,
+                **({'recipe_search_mode': True} if response.meta.get('recipe_search_mode') else {}),
+            }
         )
 
     def process_recipe_request(self, request, response):
         match = re.search(r'/rezepte/(\d+)/', request.url)
         recipe_id = match.group(1) if match else None
 
-        if self.deduplication_enabled and recipe_id and recipe_id in self.existing_recipe_ids:
+        if (
+            self.deduplication_enabled
+            and not self.update_existing
+            and recipe_id
+            and recipe_id in self.existing_recipe_ids
+        ):
             self.logger.debug(
                 'Skipping already-known recipe %s (found on %s)', recipe_id, response.url
             )
@@ -67,15 +142,121 @@ class ChefkochSpider(CrawlSpider):
         self.logger.debug(
             'Queuing recipe %s from %s', request.url, response.url
         )
-        return request.replace(
+        meta = {**request.meta}
+        meta.pop('download_slot', None)
+        if response.meta.get('recipe_search_mode'):
+            meta['recipe_search_mode'] = True
+        if self.update_existing:
+            meta['dont_cache'] = True
+        return request.replace(priority=10, meta=meta)
+
+    async def parse_search_page(self, response, search_urls, next_search_index):
+        async for result in self._parse(response):
+            yield result
+
+        if next_search_index >= len(search_urls):
+            return
+
+        delay = self.settings.getfloat('CATEGORY_DOWNLOAD_DELAY', 30.0)
+        await sleep(delay)
+        yield Request(
+            url=search_urls[next_search_index],
+            callback=self.parse_search_page,
+            cb_kwargs={
+                'search_urls': search_urls,
+                'next_search_index': next_search_index + 1,
+            },
             priority=10,
-            meta={**request.meta, 'download_delay': self.settings.getfloat('DOWNLOAD_DELAY', 2.0)}
+            meta={
+                'download_slot': CATEGORY_DOWNLOAD_SLOT,
+                'dont_cache': self.update_existing,
+                'recipe_search_mode': True,
+            },
         )
 
-    def start_requests(self):
+    def _requests_to_follow(self, response):
+        requests = [request for request in super()._requests_to_follow(response) if request is not None]
+        random.shuffle(requests)
+        yield from requests
+
+    async def start(self):
+        recipe_json_file = self.settings.get('RECIPE_JSON_FILE')
+        if recipe_json_file:
+            self.logger.info('Seeding recipe-link discovery from JSON Lines file %s', recipe_json_file)
+            urls = set()
+            search_words = {}
+            with open(recipe_json_file, encoding='utf-8') as fh:
+                for line in fh:
+                    try:
+                        recipe = json.loads(line)
+                        url = recipe.get('url')
+                    except (json.JSONDecodeError, AttributeError):
+                        continue
+                    if not isinstance(url, str):
+                        continue
+                    url = strip_hash_qs(url)
+                    parsed_url = urlsplit(url)
+                    if (
+                        parsed_url.scheme in ('http', 'https')
+                        and parsed_url.hostname
+                        and (parsed_url.hostname == 'chefkoch.de' or parsed_url.hostname.endswith('.chefkoch.de'))
+                        and re.match(r'^/rezepte/\d+(?:/|$)', parsed_url.path)
+                    ):
+                        urls.add(url)
+                        if self.recipe_search_mode:
+                            for word in recipe_search_terms(url, recipe.get('ingredients')):
+                                search_words.setdefault(word.casefold(), word)
+            urls = list(urls)
+            if self.recipe_search_mode:
+                search_words = list(search_words.values())
+                random.shuffle(search_words)
+                if not search_words:
+                    self.logger.warning('No usable recipe slugs found in %s', recipe_json_file)
+                    return
+                search_urls = [
+                    'https://www.chefkoch.de/suche?' + urlencode({
+                        'wo': '2',
+                        'suche': word,
+                    })
+                    for word in search_words
+                ]
+                self.logger.info(
+                    'Searching Chefkoch for %d distinct slug words from %s',
+                    len(search_words), recipe_json_file
+                )
+                for word in search_words:
+                    self.logger.debug('Searching Chefkoch for "%s"', word)
+                yield Request(
+                    url=search_urls[0],
+                    callback=self.parse_search_page,
+                    cb_kwargs={
+                        'search_urls': search_urls,
+                        'next_search_index': 1,
+                    },
+                    priority=10,
+                    meta={
+                        'download_slot': CATEGORY_DOWNLOAD_SLOT,
+                        'dont_cache': self.update_existing,
+                        'recipe_search_mode': True,
+                    }
+                )
+                return
+            random.shuffle(urls)
+            for url in urls:
+                yield Request(
+                    url=url,
+                    callback=self.parse_seed_recipe,
+                    priority=10,
+                    meta={
+                        'dont_cache': self.update_existing
+                    }
+                )
+            return
+
         recipe_urls = self.settings.get('RECIPE_URLS')
         if recipe_urls is not None:
             self.logger.info('Seeding from file %s' % recipe_urls)
+            urls = []
             with open(recipe_urls) as fh:
                 for line in fh:
                     url = line.strip()
@@ -83,9 +264,22 @@ class ChefkochSpider(CrawlSpider):
                         match = re.search(r'/rezepte/(\d+)/', url)
                         if match and match.group(1) in self.existing_recipe_ids:
                             continue
-                    yield Request(url=url, callback=self.parse_recipe)
+                    urls.append(url)
+            random.shuffle(urls)
+            for url in urls:
+                yield Request(url=url, callback=self.parse_recipe)
         else:
-            for r in super().start_requests(): yield r
+            async for request in super().start():
+                yield request.replace(
+                    meta={
+                        **request.meta,
+                        'download_slot': CATEGORY_DOWNLOAD_SLOT,
+                    }
+                )
+
+    def parse_seed_recipe(self, response):
+        yield self.parse_recipe(response)
+        yield from self._requests_to_follow(response)
 
     def parse_recipe(self, response):
         meta = {

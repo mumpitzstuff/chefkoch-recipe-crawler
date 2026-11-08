@@ -21,14 +21,15 @@ class DuplicatesPipeline:
         if not crawler.settings.getbool('DEDUPLICATION_ENABLED', True):
             raise NotConfigured("Deduplication disabled via DEDUPLICATION_ENABLED=False")
         existing_file = crawler.settings.get('EXISTING_RECIPES_FILE', 'recipes.jsonl')
-        instance = cls(existing_file=existing_file)
+        update_existing = crawler.settings.getbool('UPDATE_EXISTING', False)
+        instance = cls(existing_file=existing_file, update_existing=update_existing)
         instance.crawler = crawler
         return instance
 
-    def __init__(self, existing_file='recipes.jsonl'):
+    def __init__(self, existing_file='recipes.jsonl', update_existing=False):
         # Pre-load IDs from a previous run's output file so we also catch
         # cross-run duplicates that slipped past the spider-level filter.
-        self.seen_ids = load_existing_recipe_ids(existing_file)
+        self.seen_ids = set() if update_existing else load_existing_recipe_ids(existing_file)
         self.crawler = None
 
     def process_item(self, item, spider=None):

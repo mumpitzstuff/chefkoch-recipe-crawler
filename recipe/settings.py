@@ -1,18 +1,19 @@
 
 BOT_NAME = "recipe"
 SPIDER_MODULES = ["recipe.spiders"]
+LOG_FORMATTER = "recipe.logformatter.RecipeLogFormatter"
+
+# Scrapy's optional callback-source AST check can fail on inspected source.
+WARN_ON_GENERATOR_RETURN_VALUE = False
 
 # Pagination links only appear during browsing through the pages, needs depth.
 DEPTH_LIMIT = 500
 
-# Per-request download delays (applied via request.meta['download_delay'] in the spider).
-# Recipe pages use DOWNLOAD_DELAY; category/search pages use CATEGORY_DOWNLOAD_DELAY.
+# Recipe pages use the default domain slot; category/search pages use a named slot.
 DOWNLOAD_DELAY = 1.2
 CATEGORY_DOWNLOAD_DELAY = 30.0
-# Disable ±50% jitter so our explicit per-request delays are applied exactly.
-# (request.meta['download_delay'] is never randomized by Scrapy regardless,
-# but this keeps the global fallback consistent too.)
-RANDOMIZE_DOWNLOAD_DELAY = False
+# Keep both slot delays exact.
+DOWNLOAD_DELAY_JITTER = 0
 
 # Mimic a real browser to avoid bot detection.
 # The server blocks requests based on headers, not IP (same IP works in a browser).
@@ -40,7 +41,12 @@ REACTOR_THREADPOOL_MAXSIZE = 50
 
 # Deduplication of recipes (skips already scraped recipes from recipes.jsonl and drops duplicates)
 DEDUPLICATION_ENABLED = True
+RECIPE_SEARCH_MODE = False
 
+# Re-fetch recipes in RECIPE_JSON_FILE and include refreshed plus newly discovered items.
+UPDATE_EXISTING = False
+
+RETRY_TIMES = 50
 RETRY_HTTP_CODES = [429]
 
 DOWNLOADER_MIDDLEWARES = {

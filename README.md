@@ -58,6 +58,51 @@ cat urls | sort | uniq >urls.uniq
 scrapy crawl chefkoch -s RECIPE_URLS=urls.uniq -s DEPTH_LIMIT=0 # ...
 ```
 
+Alternatively, to discover more recipes starting from an existing JSON Lines output file,
+seed the spider from that file. The spider visits those recipe URLs in random
+order and follows recipe and category links found on each page. Category pages use the
+configured `CATEGORY_DOWNLOAD_DELAY` (30 seconds by default). Already-saved recipes are
+not written again:
+
+```sh
+scrapy crawl chefkoch -s RECIPE_JSON_FILE=recipes.jsonl -O discovered.jsonl
+```
+
+To discover recipes through Chefkoch search instead, enable `RECIPE_SEARCH_MODE`.
+The spider submits a separate search for each distinct slug word that starts with
+an uppercase letter and the first alphabetic word from each ingredient name across
+all recipes in the input file, in random order. Search requests are spaced by `CATEGORY_DOWNLOAD_DELAY`
+(30 seconds by default). It follows recipe links from each search result page without
+following unrelated category pages. Search result pagination pages for the same
+term are followed with the same delay:
+
+```sh
+scrapy crawl chefkoch -s RECIPE_JSON_FILE=recipes.jsonl -s RECIPE_SEARCH_MODE=True -O search-discovered.jsonl
+```
+
+To refresh the existing recipes as well as add newly discovered ones, enable
+`UPDATE_EXISTING`. This bypasses existing-ID filtering and the HTTP cache. Keep the
+input and output files separate so the seed data is not overwritten while it is being
+read:
+
+```sh
+scrapy crawl chefkoch -s RECIPE_JSON_FILE=recipes.jsonl -s UPDATE_EXISTING=True -O recipes-updated.jsonl
+```
+
+The output contains the refreshed seed recipes and new discoveries, with duplicate IDs
+within the run removed. Check the crawl log for failed requests before replacing the
+original file; failed recipes will not appear in the output.
+
+To combine the original file with the crawl output, keeping refreshed records when IDs
+are present in both files, run:
+
+```sh
+python merge.py recipes.jsonl recipes-updated.jsonl -o recipes-merged.jsonl
+```
+
+Input files are read in order, so the last file takes precedence for duplicate recipe
+IDs. The output must be a separate file from the inputs.
+
 
 ## Transform
 

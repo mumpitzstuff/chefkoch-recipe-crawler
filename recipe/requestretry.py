@@ -1,5 +1,9 @@
-from twisted.internet import defer, reactor
-from scrapy.downloadermiddlewares.retry import RetryMiddleware
+import time
+
+from twisted.internet import defer
+from scrapy.downloadermiddlewares.retry import RetryMiddleware, get_retry_request
+from scrapy.utils.asyncio import call_later
+from scrapy.utils.defer import maybe_deferred_to_future
 from scrapy.utils.response import response_status_message
 
 
@@ -16,14 +20,15 @@ class TooManyRequestsRetryMiddleware(RetryMiddleware):
     wait silently if it is shorter.
     """
 
-    DEFAULT_DELAY = 300  # seconds
+    DEFAULT_DELAY = 600  # seconds
     MAX_DELAY = 600      # cap absurd Retry-After values
 
     def __init__(self, settings):
         super().__init__(settings)
         self._pause_active = False   # True while the engine is paused for 429
         self._waiters = []           # Deferreds waiting for the engine to resume
-        self._delayed_call = None    # The active reactor timer (IDelayedCall)
+        self._delayed_call = None    # The active timeout handle
+        self._pause_until = None
 
     async def process_response(self, request, response, spider):
         if request.meta.get('dont_retry', False):
@@ -40,14 +45,15 @@ class TooManyRequestsRetryMiddleware(RetryMiddleware):
                     spider.logger.info(
                         'Got 429 for %s — pausing engine for %s seconds.', request, delay
                     )
-                    self._delayed_call = reactor.callLater(
-                        delay, self._unpause, spider
-                    )
+                    self._pause_until = time.monotonic() + delay
+                    self._delayed_call = call_later(delay, self._unpause, spider)
                 else:
                     # Engine is already paused — extend timer if this 429 needs meaningfully longer.
-                    remaining = self._delayed_call.getTime() - reactor.seconds()
+                    remaining = self._pause_until - time.monotonic()
                     if delay > remaining + 1:  # +1s tolerance avoids spurious resets when delays are equal
-                        self._delayed_call.reset(delay)
+                        self._pause_until = time.monotonic() + delay
+                        self._delayed_call.cancel()
+                        self._delayed_call = call_later(delay, self._unpause, spider)
                         spider.logger.info(
                             'Got 429 for %s with longer Retry-After — extending pause to %s seconds.',
                             request, delay
@@ -60,10 +66,10 @@ class TooManyRequestsRetryMiddleware(RetryMiddleware):
                 # All 429 responses wait here until the engine is unpaused.
                 d = defer.Deferred()
                 self._waiters.append(d)
-                await d
+                await maybe_deferred_to_future(d)
 
             reason = response_status_message(response.status)
-            return self._retry(request, reason, spider) or response
+            return get_retry_request(request, spider=spider, reason=reason) or response
 
         return response
 
@@ -84,6 +90,7 @@ class TooManyRequestsRetryMiddleware(RetryMiddleware):
         """Called by reactor.callLater when the backoff period expires."""
         self._pause_active = False
         self._delayed_call = None
+        self._pause_until = None
         spider.crawler.engine.unpause()
         spider.logger.info('Engine resumed after 429 backoff.')
 

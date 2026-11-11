@@ -42,6 +42,7 @@ REACTOR_THREADPOOL_MAXSIZE = 50
 # Deduplication of recipes (skips already scraped recipes from recipes.jsonl and drops duplicates)
 DEDUPLICATION_ENABLED = True
 RECIPE_SEARCH_MODE = False
+RECIPE_SEARCH_SUGGESTION_LIMIT = 20
 
 # Re-fetch recipes in RECIPE_JSON_FILE and include refreshed plus newly discovered items.
 UPDATE_EXISTING = False

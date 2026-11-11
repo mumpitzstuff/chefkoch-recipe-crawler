@@ -71,10 +71,14 @@ scrapy crawl chefkoch -s RECIPE_JSON_FILE=recipes.jsonl -O discovered.jsonl
 To discover recipes through Chefkoch search instead, enable `RECIPE_SEARCH_MODE`.
 The spider submits a separate search for each distinct slug word that starts with
 an uppercase letter and the first alphabetic word from each ingredient name across
-all recipes in the input file, in random order. Search requests are spaced by `CATEGORY_DOWNLOAD_DELAY`
-(30 seconds by default). It follows recipe links from each search result page without
-following unrelated category pages. Search result pagination pages for the same
-term are followed with the same delay:
+all recipes in the input file, in random order. Before searching, it requests up to
+`RECIPE_SEARCH_SUGGESTION_LIMIT` autocomplete suggestions (20 by default) for the
+first seed term and adds their labels as search terms. The suggestion endpoint
+currently returns the same popular-search labels for different terms, so suggestions
+may not be relevant to the seed. Search requests are spaced by
+`CATEGORY_DOWNLOAD_DELAY` (30 seconds by default). It follows recipe links from each
+search result page without following unrelated category pages. Search result
+pagination pages for the same term are followed with the same delay:
 
 ```sh
 scrapy crawl chefkoch -s RECIPE_JSON_FILE=recipes.jsonl -s RECIPE_SEARCH_MODE=True -O search-discovered.jsonl

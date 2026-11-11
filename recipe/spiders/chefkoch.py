@@ -11,6 +11,7 @@ from ..util import text, html, strip_hash_qs, load_existing_recipe_ids
 
 SEARCH_RESULTS_PAGE_RE = re.compile(r'^/rs/s\d+/([^/]+)/Rezepte\.html$')
 CATEGORY_DOWNLOAD_SLOT = 'chefkoch-category'
+RECIPE_SUGGESTIONS_URL = 'https://api.chefkoch.de/v2/search/suggestions/recipes'
 
 
 def normalize_markdown_href(value):
@@ -85,6 +86,9 @@ class ChefkochSpider(CrawlSpider):
         )
         spider.recipe_json_file = crawler.settings.get('RECIPE_JSON_FILE')
         spider.recipe_search_mode = crawler.settings.getbool('RECIPE_SEARCH_MODE', False)
+        spider.recipe_search_suggestion_limit = crawler.settings.getint(
+            'RECIPE_SEARCH_SUGGESTION_LIMIT', 20
+        )
         if spider.recipe_search_mode and not spider.recipe_json_file:
             raise ValueError('RECIPE_SEARCH_MODE requires RECIPE_JSON_FILE')
         spider.update_existing = crawler.settings.getbool('UPDATE_EXISTING', False)
@@ -150,9 +154,101 @@ class ChefkochSpider(CrawlSpider):
             meta['dont_cache'] = True
         return request.replace(priority=10, meta=meta)
 
+    def start_recipe_searches(self, search_terms):
+        search_urls = [
+            'https://www.chefkoch.de/suche?' + urlencode({
+                'wo': '2',
+                'suche': term,
+            })
+            for term in search_terms
+        ]
+        self.logger.info('Searching Chefkoch for %d distinct terms', len(search_terms))
+        for term in search_terms:
+            self.logger.debug('Searching Chefkoch for "%s"', term)
+        return Request(
+            url=search_urls[0],
+            callback=self.parse_search_page,
+            cb_kwargs={
+                'search_urls': search_urls,
+                'next_search_index': 1,
+            },
+            priority=10,
+            meta={
+                'download_slot': CATEGORY_DOWNLOAD_SLOT,
+                'dont_cache': self.update_existing,
+                'recipe_search_mode': True,
+                'handle_httpstatus_all': True,
+            },
+        )
+
+    def parse_recipe_suggestions(self, response, search_terms):
+        suggestion_terms = []
+        if 200 <= response.status < 300:
+            try:
+                payload = json.loads(response.text)
+            except json.JSONDecodeError:
+                payload = {}
+            suggestions = payload.get('suggestions', []) if isinstance(payload, dict) else []
+            if not isinstance(suggestions, list):
+                suggestions = []
+            for suggestion in suggestions:
+                if not isinstance(suggestion, dict):
+                    continue
+                label = suggestion.get('label')
+                if isinstance(label, str):
+                    label = ' '.join(label.split())
+                    if label:
+                        suggestion_terms.append(label)
+        else:
+            self.logger.warning(
+                'Recipe suggestions returned HTTP %d; continuing with seed terms',
+                response.status,
+            )
+
+        distinct_terms = []
+        seen_terms = set()
+        for term in [*search_terms, *suggestion_terms]:
+            term = ' '.join(term.split())
+            key = term.casefold()
+            if term and key not in seen_terms:
+                seen_terms.add(key)
+                distinct_terms.append(term)
+
+        seed_term_keys = {term.casefold() for term in search_terms}
+        added_suggestions = sum(
+            term.casefold() not in seed_term_keys for term in distinct_terms
+        )
+        self.logger.info(
+            'Added %d distinct autocomplete terms to recipe search', added_suggestions
+        )
+        random.shuffle(distinct_terms)
+        yield self.start_recipe_searches(distinct_terms)
+
+    def request_recipe_suggestions(self, search_terms):
+        query = urlencode({
+            'term': search_terms[0],
+            'limit': self.recipe_search_suggestion_limit,
+            'format': 'extended',
+            'highlightPreTag': '<strong>',
+            'highlightPostTag': '</strong>',
+        })
+        return Request(
+            url=f'{RECIPE_SUGGESTIONS_URL}?{query}',
+            callback=self.parse_recipe_suggestions,
+            cb_kwargs={'search_terms': search_terms},
+            headers={'Accept': 'application/json'},
+            priority=20,
+            meta={
+                'download_slot': CATEGORY_DOWNLOAD_SLOT,
+                'dont_cache': self.update_existing,
+                'handle_httpstatus_all': True,
+            },
+        )
+
     async def parse_search_page(self, response, search_urls, next_search_index):
-        async for result in self._parse(response):
-            yield result
+        if 200 <= response.status < 300:
+            async for result in self._parse(response):
+                yield result
 
         if next_search_index >= len(search_urls):
             return
@@ -171,6 +267,7 @@ class ChefkochSpider(CrawlSpider):
                 'download_slot': CATEGORY_DOWNLOAD_SLOT,
                 'dont_cache': self.update_existing,
                 'recipe_search_mode': True,
+                'handle_httpstatus_all': True,
             },
         )
 
@@ -209,37 +306,18 @@ class ChefkochSpider(CrawlSpider):
             urls = list(urls)
             if self.recipe_search_mode:
                 search_words = list(search_words.values())
-                random.shuffle(search_words)
                 if not search_words:
                     self.logger.warning('No usable recipe slugs found in %s', recipe_json_file)
                     return
-                search_urls = [
-                    'https://www.chefkoch.de/suche?' + urlencode({
-                        'wo': '2',
-                        'suche': word,
-                    })
-                    for word in search_words
-                ]
                 self.logger.info(
                     'Searching Chefkoch for %d distinct slug words from %s',
                     len(search_words), recipe_json_file
                 )
-                for word in search_words:
-                    self.logger.debug('Searching Chefkoch for "%s"', word)
-                yield Request(
-                    url=search_urls[0],
-                    callback=self.parse_search_page,
-                    cb_kwargs={
-                        'search_urls': search_urls,
-                        'next_search_index': 1,
-                    },
-                    priority=10,
-                    meta={
-                        'download_slot': CATEGORY_DOWNLOAD_SLOT,
-                        'dont_cache': self.update_existing,
-                        'recipe_search_mode': True,
-                    }
-                )
+                if self.recipe_search_suggestion_limit > 0:
+                    yield self.request_recipe_suggestions(search_words)
+                else:
+                    random.shuffle(search_words)
+                    yield self.start_recipe_searches(search_words)
                 return
             random.shuffle(urls)
             for url in urls:

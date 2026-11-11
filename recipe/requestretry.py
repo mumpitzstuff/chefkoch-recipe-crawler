@@ -30,10 +30,11 @@ class TooManyRequestsRetryMiddleware(RetryMiddleware):
         self._delayed_call = None    # The active timeout handle
         self._pause_until = None
 
-    async def process_response(self, request, response, spider):
+    async def process_response(self, request, response):
         if request.meta.get('dont_retry', False):
             return response
 
+        spider = self.crawler.spider
         if response.status in self.retry_http_codes:
             if response.status == 429:
                 delay = self._parse_delay(response)

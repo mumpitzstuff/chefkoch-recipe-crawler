@@ -70,18 +70,32 @@ scrapy crawl chefkoch -s RECIPE_JSON_FILE=recipes.jsonl -O discovered.jsonl
 
 To discover recipes through Chefkoch search instead, enable `RECIPE_SEARCH_MODE`.
 The spider submits a separate search for each distinct slug word that starts with
-an uppercase letter and the first alphabetic word from each ingredient name across
-all recipes in the input file, in random order. Before searching, it requests up to
+an uppercase letter, the first alphabetic word from each ingredient name, each tag,
+and the author name across all recipes in the input file, in random order. Before
+searching, it requests up to
 `RECIPE_SEARCH_SUGGESTION_LIMIT` autocomplete suggestions (20 by default) for the
 first seed term and adds their labels as search terms. The suggestion endpoint
-currently returns the same popular-search labels for different terms, so suggestions
-may not be relevant to the seed. Search requests are spaced by
+currently returns the same popular-search labels and search links for different terms,
+so suggestions may not be relevant to the seed. Each suggestion's direct search
+link is used when available. Search requests are spaced by
 `CATEGORY_DOWNLOAD_DELAY` (30 seconds by default). It follows recipe links from each
 search result page without following unrelated category pages. Search result
 pagination pages for the same term are followed with the same delay:
+Terms already searched are not submitted again. INFO logs report how many terms
+were skipped as duplicates; DEBUG logs list those terms.
 
 ```sh
 scrapy crawl chefkoch -s RECIPE_JSON_FILE=recipes.jsonl -s RECIPE_SEARCH_MODE=True -O search-discovered.jsonl
+```
+
+To search using only recipe author names, enable `AUTHOR_SEARCH_MODE` instead.
+The spider searches each distinct `author_name` from the input file, then continues
+searching with author names from recipes found in those results. Unlike
+`RECIPE_SEARCH_MODE`, it does not search using recipe slugs, ingredients, tags, or
+autocomplete suggestions. The two search modes cannot be combined:
+
+```sh
+scrapy crawl chefkoch -s RECIPE_JSON_FILE=recipes.jsonl -s AUTHOR_SEARCH_MODE=True -O author-discovered.jsonl
 ```
 
 To refresh the existing recipes as well as add newly discovered ones, enable
@@ -97,6 +111,13 @@ The output contains the refreshed seed recipes and new discoveries, with duplica
 within the run removed. Check the crawl log for failed requests before replacing the
 original file; failed recipes will not appear in the output.
 
+To only refresh the recipes in `RECIPE_JSON_FILE` without discovering new recipes or
+following links, enable `UPDATE_ONLY`:
+
+```sh
+scrapy crawl chefkoch -s RECIPE_JSON_FILE=recipes.jsonl -s UPDATE_ONLY=True -O recipes-updated.jsonl
+```
+
 To combine the original file with the crawl output, keeping refreshed records when IDs
 are present in both files, run:
 
@@ -106,6 +127,48 @@ python merge.py recipes.jsonl recipes-updated.jsonl -o recipes-merged.jsonl
 
 Input files are read in order, so the last file takes precedence for duplicate recipe
 IDs. The output must be a separate file from the inputs.
+
+### Migrate the JSONL output to SQLite
+
+After the crawl has finished, migrate its JSON Lines output into a SQLite database:
+
+```sh
+python migrate_to_sqlite.py recipes.jsonl -o recipes.sqlite3
+```
+
+By default, images are not downloaded (`--images none`). Picture download and update
+options can be controlled via `--images`:
+
+```sh
+# 1. Download pictures for recipes:
+python migrate_to_sqlite.py recipes.jsonl -o recipes.sqlite3 --images download
+
+# 2. Update existing recipes: replace existing pictures by newer versions + add new pictures:
+python migrate_to_sqlite.py recipes.jsonl -o recipes.sqlite3 --images replace
+
+# 3. Update existing recipes: only download and add new pictures (keep existing unchanged):
+python migrate_to_sqlite.py recipes.jsonl -o recipes.sqlite3 --images add-new
+
+# 4. Download only the main picture:
+python migrate_to_sqlite.py recipes.jsonl -o recipes.sqlite3 --images main
+```
+
+Interrupted migrations resume automatically when the same input and SQLite database
+are used again. Use `--restart` to ignore saved progress and start from the first line:
+
+```sh
+python migrate_to_sqlite.py recipes.jsonl -o recipes.sqlite3 --restart
+```
+
+Alternatively, `--image-update-mode {replace,add-new}` can be combined with
+`--download-images` and `--update-existing`.
+
+The database contains `recipes`, `recipe_images`, `ingredients`, and `preparation_steps`
+tables. Up to 10 recipe pictures are stored per recipe in `recipe_images` with their
+`position` (1–10), `url`, `image_data` (BLOB), and `image_mime_type`. Recipe details
+are also retained as JSON in `recipes.data_json`. New recipe IDs are inserted by default;
+existing records are left unchanged unless `--update-existing` or an update image mode
+(`replace` or `add-new`) is specified.
 
 
 ## Transform

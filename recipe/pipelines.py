@@ -21,7 +21,10 @@ class DuplicatesPipeline:
         if not crawler.settings.getbool('DEDUPLICATION_ENABLED', True):
             raise NotConfigured("Deduplication disabled via DEDUPLICATION_ENABLED=False")
         existing_file = crawler.settings.get('EXISTING_RECIPES_FILE', 'recipes.jsonl')
-        update_existing = crawler.settings.getbool('UPDATE_EXISTING', False)
+        update_existing = (
+            crawler.settings.getbool('UPDATE_EXISTING', False)
+            or crawler.settings.getbool('UPDATE_ONLY', False)
+        )
         instance = cls(existing_file=existing_file, update_existing=update_existing)
         instance.crawler = crawler
         return instance

@@ -9,7 +9,7 @@ from scrapy.utils.asyncio import sleep
 from ..util import text, html, strip_hash_qs, load_existing_recipe_ids
 
 
-SEARCH_RESULTS_PAGE_RE = re.compile(r'^/rs/s\d+/([^/]+)/Rezepte\.html$')
+SEARCH_RESULTS_PAGE_RE = re.compile(r'^/rs/s\d+(?:[a-z]\d+(?:,\d+)*)?/([^/]+)/Rezepte\.html$')
 CATEGORY_DOWNLOAD_SLOT = 'chefkoch-category'
 RECIPE_SUGGESTIONS_URL = 'https://api.chefkoch.de/v2/search/suggestions/recipes'
 
@@ -17,6 +17,10 @@ RECIPE_SUGGESTIONS_URL = 'https://api.chefkoch.de/v2/search/suggestions/recipes'
 def normalize_markdown_href(value):
     match = re.fullmatch(r'\[[^\]]+\]\((https?://[^)\s]+)\)', value)
     return match.group(1) if match else value
+
+
+def search_term_key(value):
+    return re.sub(r'[^0-9a-zäöüß]+', '', value.casefold())
 
 
 def recipe_search_words(url):
@@ -27,7 +31,7 @@ def recipe_search_words(url):
     return list(dict.fromkeys(word for word in words if word and word[0].isupper()))
 
 
-def recipe_search_terms(url, ingredients):
+def recipe_search_terms(url, ingredients, tags, author_name=None):
     terms = recipe_search_words(url)
     if isinstance(ingredients, list):
         for ingredient in ingredients:
@@ -38,7 +42,20 @@ def recipe_search_terms(url, ingredients):
                 match = re.search(r'[^\W\d_]+', name)
                 if match:
                     terms.append(match.group())
+    if isinstance(tags, list):
+        terms.extend(' '.join(tag.split()) for tag in tags if isinstance(tag, str) and tag.strip())
+    if isinstance(author_name, str):
+        author_name = ' '.join(author_name.split())
+        if author_name:
+            terms.append(author_name)
     return terms
+
+
+def author_search_terms(author_name):
+    if not isinstance(author_name, str):
+        return []
+    author_name = ' '.join(author_name.split())
+    return [author_name] if author_name else []
 
 
 class ChefkochSpider(CrawlSpider):
@@ -50,7 +67,7 @@ class ChefkochSpider(CrawlSpider):
         # category pages — crawled slowly to avoid triggering rate limits
         Rule(
             LinkExtractor(
-                allow=(r'/rs/s\d+(?:t\d+(?:,\d+)*)?/'),
+                allow=(r'/rs/s\d+(?:[a-z]\d+(?:,\d+)*)?/'),
                 process_value=normalize_markdown_href
             ),
             process_request='process_category_request'
@@ -86,12 +103,24 @@ class ChefkochSpider(CrawlSpider):
         )
         spider.recipe_json_file = crawler.settings.get('RECIPE_JSON_FILE')
         spider.recipe_search_mode = crawler.settings.getbool('RECIPE_SEARCH_MODE', False)
+        spider.author_search_mode = crawler.settings.getbool('AUTHOR_SEARCH_MODE', False)
         spider.recipe_search_suggestion_limit = crawler.settings.getint(
             'RECIPE_SEARCH_SUGGESTION_LIMIT', 20
         )
-        if spider.recipe_search_mode and not spider.recipe_json_file:
-            raise ValueError('RECIPE_SEARCH_MODE requires RECIPE_JSON_FILE')
-        spider.update_existing = crawler.settings.getbool('UPDATE_EXISTING', False)
+        spider.searched_search_terms = set()
+        if (spider.recipe_search_mode or spider.author_search_mode) and not spider.recipe_json_file:
+            mode = 'AUTHOR_SEARCH_MODE' if spider.author_search_mode else 'RECIPE_SEARCH_MODE'
+            raise ValueError(f'{mode} requires RECIPE_JSON_FILE')
+        if spider.recipe_search_mode and spider.author_search_mode:
+            raise ValueError('RECIPE_SEARCH_MODE and AUTHOR_SEARCH_MODE cannot be combined')
+        spider.update_only = crawler.settings.getbool('UPDATE_ONLY', False)
+        if spider.update_only and not spider.recipe_json_file:
+            raise ValueError('UPDATE_ONLY requires RECIPE_JSON_FILE')
+        if (spider.recipe_search_mode or spider.author_search_mode) and spider.update_only:
+            raise ValueError('UPDATE_ONLY cannot be combined with a search mode')
+        spider.update_existing = (
+            crawler.settings.getbool('UPDATE_EXISTING', False) or spider.update_only
+        )
         if spider.update_existing and not spider.recipe_json_file:
             raise ValueError('UPDATE_EXISTING requires RECIPE_JSON_FILE')
         spider.deduplication_enabled = crawler.settings.getbool('DEDUPLICATION_ENABLED', True)
@@ -102,7 +131,9 @@ class ChefkochSpider(CrawlSpider):
                 spider.logger.info('Loaded %d existing recipe IDs from %s - they will be skipped' % (len(spider.existing_recipe_ids), existing_file))
         else:
             spider.existing_recipe_ids = set()
-            if spider.update_existing:
+            if spider.update_only:
+                spider.logger.info('UPDATE_ONLY mode enabled: existing recipes from %s will be refreshed without link following.', spider.recipe_json_file)
+            elif spider.update_existing:
                 spider.logger.info('Existing recipes from %s will be refreshed.', spider.recipe_json_file)
             else:
                 spider.logger.info('Deduplication is disabled via DEDUPLICATION_ENABLED=False.')
@@ -110,21 +141,35 @@ class ChefkochSpider(CrawlSpider):
 
     def process_category_request(self, request, response):
         """Apply a generous delay to category/search pages to avoid rate limiting."""
-        if response.meta.get('recipe_search_mode'):
+        if response.meta.get('recipe_search_mode') or response.meta.get('author_search_mode'):
             request_match = SEARCH_RESULTS_PAGE_RE.fullmatch(urlsplit(request.url).path)
             if not request_match:
                 return None
-            response_match = SEARCH_RESULTS_PAGE_RE.fullmatch(urlsplit(response.url).path)
-            if (
-                response_match
-                and request_match.group(1).casefold() != response_match.group(1).casefold()
-            ):
-                return None
+            search_term = response.meta.get('search_term')
+            if search_term:
+                if (
+                    search_term_key(request_match.group(1))
+                    != search_term_key(search_term)
+                ):
+                    return None
+            else:
+                response_match = SEARCH_RESULTS_PAGE_RE.fullmatch(urlsplit(response.url).path)
+                if not response_match:
+                    return None
+                if (
+                    search_term_key(request_match.group(1))
+                    != search_term_key(response_match.group(1))
+                ):
+                    return None
         return request.replace(
             meta={
                 **request.meta,
                 'download_slot': CATEGORY_DOWNLOAD_SLOT,
-                **({'recipe_search_mode': True} if response.meta.get('recipe_search_mode') else {}),
+                **{
+                    mode: True
+                    for mode in ('recipe_search_mode', 'author_search_mode')
+                    if response.meta.get(mode)
+                },
             }
         )
 
@@ -148,45 +193,76 @@ class ChefkochSpider(CrawlSpider):
         )
         meta = {**request.meta}
         meta.pop('download_slot', None)
-        if response.meta.get('recipe_search_mode'):
-            meta['recipe_search_mode'] = True
+        if response.meta.get('recipe_search_mode') or response.meta.get('author_search_mode'):
+            mode = 'author_search_mode' if response.meta.get('author_search_mode') else 'recipe_search_mode'
+            meta[mode] = True
         if self.update_existing:
             meta['dont_cache'] = True
-        return request.replace(priority=10, meta=meta)
+        return request.replace(
+            priority=10,
+            meta=meta,
+            **({
+                'callback': (
+                    self.parse_author_search_recipe
+                    if response.meta.get('author_search_mode')
+                    else self.parse_search_recipe
+                )
+            } if response.meta.get('recipe_search_mode') or response.meta.get('author_search_mode') else {})
+        )
 
-    def start_recipe_searches(self, search_terms):
-        search_urls = [
-            'https://www.chefkoch.de/suche?' + urlencode({
-                'wo': '2',
-                'suche': term,
-            })
-            for term in search_terms
-        ]
-        self.logger.info('Searching Chefkoch for %d distinct terms', len(search_terms))
+    def start_searches(self, search_terms, author_search_mode=False, search_urls_by_term=None):
+        distinct_terms = []
         for term in search_terms:
-            self.logger.debug('Searching Chefkoch for "%s"', term)
+            key = term.casefold()
+            if key not in self.searched_search_terms:
+                self.searched_search_terms.add(key)
+                distinct_terms.append(term)
+        search_urls_by_term = search_urls_by_term or {}
+        search_urls = []
+        for term in distinct_terms:
+            key = term.casefold()
+            search_url = search_urls_by_term.get(key)
+            if not search_url:
+                search_url = 'https://www.chefkoch.de/suche?' + urlencode({
+                    'wo': '2',
+                    'suche': term,
+                })
+            search_urls.append(search_url)
+        if not search_urls:
+            return None
+        self.logger.info(
+            'Added %d new Chefkoch search terms',
+            len(distinct_terms),
+        )
         return Request(
             url=search_urls[0],
             callback=self.parse_search_page,
             cb_kwargs={
                 'search_urls': search_urls,
                 'next_search_index': 1,
+                'search_term': distinct_terms[0],
             },
             priority=10,
             meta={
                 'download_slot': CATEGORY_DOWNLOAD_SLOT,
                 'dont_cache': self.update_existing,
-                'recipe_search_mode': True,
+                'search_term': distinct_terms[0],
+                (
+                    'author_search_mode'
+                    if author_search_mode
+                    else 'recipe_search_mode'
+                ): True,
                 'handle_httpstatus_all': True,
             },
         )
 
     def parse_recipe_suggestions(self, response, search_terms):
         suggestion_terms = []
+        suggestion_urls_by_term = {}
         if 200 <= response.status < 300:
             try:
-                payload = json.loads(response.text)
-            except json.JSONDecodeError:
+                payload = json.loads(response.body.decode('utf-8'))
+            except (json.JSONDecodeError, UnicodeDecodeError):
                 payload = {}
             suggestions = payload.get('suggestions', []) if isinstance(payload, dict) else []
             if not isinstance(suggestions, list):
@@ -199,6 +275,9 @@ class ChefkochSpider(CrawlSpider):
                     label = ' '.join(label.split())
                     if label:
                         suggestion_terms.append(label)
+                        link = suggestion.get('link')
+                        if isinstance(link, str) and link.strip():
+                            suggestion_urls_by_term[label.casefold()] = response.urljoin(link)
         else:
             self.logger.warning(
                 'Recipe suggestions returned HTTP %d; continuing with seed terms',
@@ -219,10 +298,17 @@ class ChefkochSpider(CrawlSpider):
             term.casefold() not in seed_term_keys for term in distinct_terms
         )
         self.logger.info(
-            'Added %d distinct autocomplete terms to recipe search', added_suggestions
+            'Found %d unique recipe search terms; added %d distinct autocomplete terms',
+            len(distinct_terms),
+            added_suggestions,
         )
         random.shuffle(distinct_terms)
-        yield self.start_recipe_searches(distinct_terms)
+        request = self.start_searches(
+            distinct_terms,
+            search_urls_by_term=suggestion_urls_by_term,
+        )
+        if request:
+            yield request
 
     def request_recipe_suggestions(self, search_terms):
         query = urlencode({
@@ -245,7 +331,7 @@ class ChefkochSpider(CrawlSpider):
             },
         )
 
-    async def parse_search_page(self, response, search_urls, next_search_index):
+    async def parse_search_page(self, response, search_urls, next_search_index, search_term=None):
         if 200 <= response.status < 300:
             async for result in self._parse(response):
                 yield result
@@ -261,12 +347,18 @@ class ChefkochSpider(CrawlSpider):
             cb_kwargs={
                 'search_urls': search_urls,
                 'next_search_index': next_search_index + 1,
+                'search_term': search_term,
             },
             priority=10,
             meta={
                 'download_slot': CATEGORY_DOWNLOAD_SLOT,
                 'dont_cache': self.update_existing,
-                'recipe_search_mode': True,
+                'search_term': search_term,
+                (
+                    'author_search_mode'
+                    if response.meta.get('author_search_mode')
+                    else 'recipe_search_mode'
+                ): True,
                 'handle_httpstatus_all': True,
             },
         )
@@ -300,24 +392,43 @@ class ChefkochSpider(CrawlSpider):
                         and re.match(r'^/rezepte/\d+(?:/|$)', parsed_url.path)
                     ):
                         urls.add(url)
-                        if self.recipe_search_mode:
-                            for word in recipe_search_terms(url, recipe.get('ingredients')):
+                        if self.author_search_mode:
+                            for term in author_search_terms(recipe.get('author_name')):
+                                search_words.setdefault(term.casefold(), term)
+                        elif self.recipe_search_mode:
+                            for word in recipe_search_terms(
+                                url,
+                                recipe.get('ingredients'),
+                                recipe.get('tags'),
+                                recipe.get('author_name'),
+                            ):
                                 search_words.setdefault(word.casefold(), word)
             urls = list(urls)
-            if self.recipe_search_mode:
+            if self.recipe_search_mode or self.author_search_mode:
                 search_words = list(search_words.values())
                 if not search_words:
-                    self.logger.warning('No usable recipe slugs found in %s', recipe_json_file)
+                    self.logger.warning(
+                        'No usable %s found in %s',
+                        'author names' if self.author_search_mode else 'recipe search terms',
+                        recipe_json_file,
+                    )
                     return
                 self.logger.info(
-                    'Searching Chefkoch for %d distinct slug words from %s',
-                    len(search_words), recipe_json_file
+                    'Searching Chefkoch for %d distinct %s from %s',
+                    len(search_words),
+                    'author names' if self.author_search_mode else 'recipe search terms',
+                    recipe_json_file,
                 )
-                if self.recipe_search_suggestion_limit > 0:
+                if self.recipe_search_mode and self.recipe_search_suggestion_limit > 0:
                     yield self.request_recipe_suggestions(search_words)
                 else:
                     random.shuffle(search_words)
-                    yield self.start_recipe_searches(search_words)
+                    request = self.start_searches(
+                        search_words,
+                        author_search_mode=self.author_search_mode,
+                    )
+                    if request:
+                        yield request
                 return
             random.shuffle(urls)
             for url in urls:
@@ -357,7 +468,32 @@ class ChefkochSpider(CrawlSpider):
 
     def parse_seed_recipe(self, response):
         yield self.parse_recipe(response)
-        yield from self._requests_to_follow(response)
+        if not self.update_only:
+            yield from self._requests_to_follow(response)
+
+    def parse_search_recipe(self, response):
+        recipe = self.parse_recipe(response)
+        yield recipe
+        request = self.start_searches(
+            recipe_search_terms(
+                recipe['url'],
+                recipe['ingredients'],
+                recipe['tags'],
+                recipe['author_name'],
+            )
+        )
+        if request:
+            yield request
+
+    def parse_author_search_recipe(self, response):
+        recipe = self.parse_recipe(response)
+        yield recipe
+        request = self.start_searches(
+            author_search_terms(recipe['author_name']),
+            author_search_mode=True,
+        )
+        if request:
+            yield request
 
     def parse_recipe(self, response):
         meta = {
@@ -374,6 +510,11 @@ class ChefkochSpider(CrawlSpider):
         if author_url:
             author_url = response.urljoin(author_url)
 
+        match = re.search(r'/rezepte/(\d+)/', response.url)
+        recipe_id = match.group(1) if match else None
+        image_urls = self.extract_images(response, recipe_id)
+        image_url = image_urls[0] if image_urls else response.css('meta[property="og:image"]::attr(content)').get()
+
         ld = self.get_ld_json_recipe(response)
         abstract = self.extract_abstract(response, ld)
         fallback_desc = (
@@ -386,7 +527,8 @@ class ChefkochSpider(CrawlSpider):
             'url': response.url,
             'url_fingerprint': self.crawler.request_fingerprinter.fingerprint(response.request).hex(),
             'name': text(response.css('h1::text').get()),
-            'image_url': response.css('meta[property="og:image"]::attr(content)').get(),
+            'image_url': image_url,
+            'image_urls': image_urls,
             'description': description or abstract,
             'abstract': abstract,
             'preparation_time': meta.get('Arbeitszeit') or text(response.css('.recipe-preptime::text').get()),
@@ -427,6 +569,56 @@ class ChefkochSpider(CrawlSpider):
             except Exception:
                 pass
         return {}
+
+    def extract_images(self, response, recipe_id=None):
+        """Extract up to 10 recipe images from the HTML DOM."""
+        if not recipe_id:
+            match = re.search(r'/rezepte/(\d+)/', response.url)
+            recipe_id = match.group(1) if match else None
+
+        image_urls = []
+        seen_keys = set()
+
+        # Extract images from DOM slider / carousel
+        for img in response.css(
+            '.ds-slider-image img, .recipe-images img, .gallery-photos img, .recipe-image-carousel img'
+        ):
+            url = None
+            srcset = img.attrib.get('srcset')
+            if srcset:
+                parts = [p.strip() for p in srcset.split(',') if p.strip()]
+                if parts:
+                    url = parts[-1].split()[0]
+            if not url:
+                url = img.attrib.get('src')
+
+            if not url:
+                continue
+
+            url = response.urljoin(url)
+
+            # Ensure image belongs to this recipe and ignore recommendations / teasers
+            if recipe_id and f'/rezepte/{recipe_id}/' not in url:
+                continue
+
+            # Deduplicate by image ID or URL (e.g. infinite loop slides)
+            match = re.search(r'/bilder/(\d+)/', url)
+            key = match.group(1) if match else url
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+
+            image_urls.append(url)
+            if len(image_urls) >= 10:
+                break
+
+        # Fallback to og:image if no images were found in the DOM slider
+        if not image_urls:
+            og_image = response.css('meta[property="og:image"]::attr(content)').get()
+            if og_image:
+                image_urls.append(og_image)
+
+        return image_urls[:10]
 
     def extract_abstract(self, response, ld):
         abstract = text(ld.get('abstract'))
@@ -478,9 +670,16 @@ class ChefkochSpider(CrawlSpider):
             else:
                 name = text(row.css('td:last-child').get())
 
+            # Amount is in .ds-ingredients-table__td--first (or first non-image td)
+            amount = text(row.css('.ds-ingredients-table__td--first').get())
+            if not amount:
+                non_img_tds = [td for td in row.css('td') if 'image' not in (td.attrib.get('class') or '')]
+                if len(non_img_tds) > 1:
+                    amount = text(non_img_tds[0].get())
+
             ingredients.append({
                 'section': section,
-                'amount': text(row.css('td:first-child').get()),
+                'amount': amount,
                 'name': name,
                 'url': url
             })

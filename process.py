@@ -50,6 +50,8 @@ class Recipe(Item):
             self.data['durations'] = ' | '.join([k + ': ' + v for k,v in self.data['durations'].items()])
         if self.data.get('tags') is not None and isinstance(self.data['tags'], list):
             self.data['tags'] = ' | '.join(self.data['tags'])
+        if self.data.get('image_urls') is not None and isinstance(self.data['image_urls'], list):
+            self.data['image_urls'] = ' | '.join(self.data['image_urls'])
         if self.data.get('nutrition') is not None and isinstance(self.data['nutrition'], dict):
             parts = []
             for k, v in self.data['nutrition'].items():
